@@ -122,8 +122,12 @@ function renderState() {
   if (!s) return;
   $('clock').textContent = s.clock;
   $('status').textContent = s.status === 'running' ? (s.pending ? `Slowed: ${s.pending} waiting` : 'Running') : s.status === 'paused' ? 'Paused' : s.status === 'finished' ? 'Day finished' : s.status;
+  if (s.status === 'stopped' && !ui.stopShown) {       // the run ended by itself: say why and what to do, once
+    ui.stopShown = true;
+    toast(s.error ? `This run stopped because of an error: ${s.error}. Start a new run from the start screen.` : 'This run has stopped and can’t be resumed. Start a new run from the start screen.', true);
+  }
   $('status').className = `status-line ${s.status}`;
-  $('pause').textContent = s.status === 'running' ? 'Pause' : 'Resume';
+  $('pause').textContent = s.status === 'running' ? 'Pause' : s.status === 'stopped' ? 'Stopped' : 'Resume';
   $('pause').disabled = !['running', 'paused'].includes(s.status);
   $('speed-idle').value = String(s.speed_idle);
   const sp = [...$('speed-pending').options].map((o) => Number(o.value)).reduce((a, b) => Math.abs(b - s.speed_pending) < Math.abs(a - s.speed_pending) ? b : a);
