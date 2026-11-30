@@ -780,6 +780,8 @@ async function loop() {
   try {
     ui.state = await ui.api.state(ui.run);
     renderState();
+    // a stopped run (it ended, or the server restarted) has no live world: stop asking for live views, check back slowly
+    if (ui.state.status === 'stopped') { ticks++; setTimeout(loop, 15000); return; }
     await refreshQueue();
     if (ui.tab === 'ops') await ui.ops.update(ui.state.minute);
     if (ticks % 2 === 0) await refreshSent();
