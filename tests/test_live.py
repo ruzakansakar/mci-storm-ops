@@ -578,3 +578,45 @@ def test_flow_gives_communication_versions_built_on_plan_and_situation_versions(
             assert {"from": f"{u['kind']}:{u['ref']}", "to": f"communication:{v['v']}", "t": v["t"]} in fl["edges"]
     assert kinds == {"network_recovery", "situation"}
     assert [v["v"] for v in comm["versions"]] == sorted(v["v"] for v in comm["versions"])
+
+
+# ------------------------------------------------------------ a day ends "finished" even when a flowchart reads the world's times
+def test_trace_times_read_clock_labels_as_well_as_iso_times():
+    from backend.execution.live_trace import hhmm
+    assert hhmm("16:10") == "16:10" and hhmm("06:30+1") == "06:30"               # the world's events (simulator/clock.fmt)
+    assert hhmm("2026-10-06T16:10:00-05:00") == "16:10" and hhmm(None) == ""      # agents' ISO times
+    assert hhmm("soon") == "soon"                                                 # never an error
+
+
+def _approve_and_reject(s, t):
+    ids = [q["id"] for q in s.queue_items()]
+    if ids and t % 7 == 0:
+        s.decide(ids[:1], "approve")
+    if ids and t % 11 == 0 and len(ids) > 1:
+        s.decide(ids[1:2], "reject", reason="no")
+
+
+def test_an_approved_delay_confirmed_by_the_world_does_not_stop_the_day(data):
+    # the run id seeds the simulated duty manager: in this one it approves WN1037's delay and the world confirms it at once
+    # ("flight_delayed", new_departure "16:10"); its flowchart used to fail at the end and turn "finished" into "stopped"
+    s = L.LiveSession("fp", data=data, pace=False, driver=_approve_and_reject, until=14 * 60)
+    s.run()
+    assert s.status == "finished" and s.error is None, getattr(s, "trace_text", s.error)
+    assert s.trace_problems == []
+    labels = [n["label"] for q in s.humans.questions if q.answered_at is not None
+              for n in (s.trace(q.id) or {"nodes": []})["nodes"] if n["kind"] == "change"]
+    assert any(re.search(r"WN1037 now departs \d\d:\d\d$", x) for x in labels), labels
+    r = s.results()
+    assert r["you"] and r["you"]["cancelled"] is not None and r["decisions"]
+
+
+def test_a_flowchart_that_cannot_be_continued_never_stops_the_day(data, monkeypatch):
+    s = L.LiveSession("a31_storm-s7-live-trace-fails", data=data, pace=False, driver=_approve_and_reject, until=11 * 60 + 30)
+
+    def broken(qid):
+        raise ValueError("cannot continue")
+    monkeypatch.setattr(s, "trace", broken)
+    s.run()
+    assert s.status == "finished" and s.error is None, getattr(s, "trace_text", s.error)
+    assert s.trace_problems and all("cannot continue" in p for p in s.trace_problems)
+    assert s.results()["you"] is not None

@@ -23,11 +23,21 @@ KIND_OF_TABLE = {v: k for k, v in AGENT_TABLE.items()}
 CREW_ACTS = ("call_in_reserve_crew", "swap_crews", "deadhead_crew")
 
 
+CLOCK_LABEL = re.compile(r"^(\d{1,2}):(\d{2})(?:\+\d+)?$")       # simulator/clock.fmt: "16:10", "06:30+1" (after midnight)
+
+
 def hhmm(t) -> str:
+    """A time as HH:MM. Agents publish ISO times; the world's own events (flight_delayed...) publish clock labels."""
     if t is None:
         return ""
     if isinstance(t, str):
-        t = datetime.fromisoformat(t)
+        m = CLOCK_LABEL.match(t.strip())
+        if m:
+            return f"{int(m.group(1)):02d}:{m.group(2)}"
+        try:
+            t = datetime.fromisoformat(t)
+        except ValueError:
+            return t                                     # not a time we know: shown as written, never an error
     return t.astimezone(TZ).strftime("%H:%M")
 
 

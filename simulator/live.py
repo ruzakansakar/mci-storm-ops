@@ -318,6 +318,7 @@ class LiveSession:
         self.thread = None
         self.conn = None
         self.save_problem = None         # the last save that failed twice (kept for the next save; never ends the session)
+        self.trace_problems = []         # end-of-day flowcharts that could not be continued (the day still finishes)
 
     # ------------------------------------------------------------ start / run
     def start(self, background=True):
@@ -603,7 +604,11 @@ class LiveSession:
         """At the end: every answered question's flowchart, continued to its destinations, is saved once more."""
         for q in self.humans.questions if self.humans else []:
             if q.answered_at is not None:
-                t = self.trace(q.id)
+                try:
+                    t = self.trace(q.id)
+                except Exception as err:                  # noqa: BLE001 - the day is over: one flowchart never undoes it
+                    self.trace_problems.append(f"question {q.id}: {type(err).__name__}: {err}")
+                    continue                              # its last saved flowchart stays
                 if t is not None:
                     self.humans.traces.append((q.id, "answered", t))
 
