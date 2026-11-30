@@ -3,9 +3,10 @@
 Only this producer writes recovery_plans. Review and human-decision records enter
 through its contract; the execution layer never edits a shared row in place.
 """
-from copy import deepcopy
 from datetime import timedelta
 import json
+
+from backend.contracts.compact import Pool, fresh_copy
 
 
 def sync_link(ctx, memory):
@@ -29,7 +30,7 @@ def sync_link(ctx, memory):
         elif e["type"] == "recovery_action_applied" and key in state and state[key]["status"] == "approved":
             state[key]["applied"] = e["occurred_at"].isoformat()      # 5b: the world carried it out; it stays in the plan
     memory.link_read_at = ctx.now
-    row = deepcopy(memory.plans[-1])
+    row = fresh_copy(memory.plans[-1])                 # its versions share repeated entries: never change them in place
     row.update(getattr(memory, "basis", None) or {})   # the upstream versions it read last (5a: no stale version recorded)
     active = set()
     for col in ("delays", "cancels", "crew_actions"):
@@ -80,7 +81,11 @@ def sync_link(ctx, memory):
     ctx.write("recovery_plans", row)
     ctx.record_event("recovery_plan_drafted", {"version": next_version, "reason": "proposal links and approval status",
                                                "applied": False})
-    memory.plans.append({**row, "planned_at": ctx.now.isoformat(), "data_as_of": ctx.now.isoformat()})
+    # Each version repeats most of the one before (crew_actions keeps every applied change): kept with those entries shared
+    # (backend/contracts/compact.py), or a day's versions alone filled hundreds of megabytes.
+    if getattr(memory, "plan_pool", None) is None:
+        memory.plan_pool = Pool()
+    memory.plans.append(memory.plan_pool.copy({**row, "planned_at": ctx.now.isoformat(), "data_as_of": ctx.now.isoformat()}))
     memory.link_signature = signature
     ctx.heartbeat({"latest_version": next_version})
     return row["approval_status"]

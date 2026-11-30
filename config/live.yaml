@@ -1,0 +1,147 @@
+# Live human-in-the-loop mode (simulator/live.py, backend/execution/live_human.py, backend/api/live.py).
+# The world is simulated; the agents run on it minute by minute; the user answers every question a person must answer.
+# Every number is a class-project assumption (marked), chosen for a person watching in real time.
+
+clock:
+  live_from: "11:00"              # assumption: 05:00 to here runs instantly with the simulated people (the morning is decided)
+  speed_idle: 5                   # assumption: simulated minutes per real second while nothing waits for the user
+  speed_pending: 0.1667           # assumption: simulated minutes per real second while something waits (1 minute per 6 s)
+  speed_min: 0.01                 # assumption: the slowest speed the user may set (sim-min per real second)
+  speed_max: 60                   # assumption: the fastest speed the user may set (the agents may still be slower than this)
+  heartbeat_timeout_s: 20         # assumption: pause on its own if no client asked for the state for this long
+  poll_s: 0.25                    # assumption: how often a paused session checks for resume (real seconds)
+  write_every_min: 5              # assumption: save the live tables every this many simulated minutes (and on every decision)
+  db_ping_after_idle_s: 60        # assumption: a database connection idle this long (real seconds) is checked before use and
+                                  # replaced if the cloud database closed it (Neon drops idle connections, e.g. while paused)
+
+decisions:
+  wait_choices_min: [10, 15]      # the brief: a question can be put off for 10 or 15 minutes
+  urgent_within_min: 10           # assumption: a question is urgent if marked urgent, safety or legal, or due within this
+  reason_max_chars: 500           # assumption: a rejection reason is short plain text
+
+# PRIORITY (higher first). Safety or legal first, then the earliest deadline, then passengers affected. The weights keep that
+# order strict: one minute of deadline (deadline / horizon = 0.25) is worth more than the whole passenger part (0.2).
+priority:
+  safety_legal: 60                # assumption: points for a safety or legal question
+  deadline: 30                    # assumption: points for a deadline due now, falling to 0 at the horizon
+  deadline_horizon_min: 120       # assumption: deadlines further away than this all count the same
+  passengers: 0.2                 # assumption: points for passengers affected (at the cap), below one deadline minute
+  passengers_cap: 300             # assumption: more passengers than this count the same
+  safety_legal_decisions:         # decisions that are about safety or the law (config/decisions.yaml)
+    fuel: [B08, B09]
+    crew_legality: [D01, D02, D03, D04, D08, D10, D11]
+    tarmac_3h: [F01, F02, F05, F06, F07, F08, F11]
+    unaccompanied_minors: [J01, J03]
+    wheelchair_passengers: [E07, J04]
+  safety_rung_max: 4              # the safety ladder: rungs 1-4 (life, injury, legal, crew legality) count as safety or legal
+
+# WAIT IS BLOCKED when another open question depends on this one. A question for flight F of the kind on the left depends on a
+# still-open question for F of a kind on the right (plus version provenance: a plan built on a still-open proposal).
+depends_on:
+  call_in_reserve_crew: [delay_flight, cancel_flight]
+  swap_crews: [delay_flight, cancel_flight]
+  deadhead_crew: [delay_flight, cancel_flight]
+  flag_crew_legality: [delay_flight, cancel_flight]
+  rebook_passenger: [delay_flight, cancel_flight]
+  draft_message: [delay_flight, cancel_flight]
+  send_status_update: [delay_flight, cancel_flight]
+  send_mass_message: [delay_flight, cancel_flight]
+  send_crew_message: [delay_flight, cancel_flight, call_in_reserve_crew, swap_crews, deadhead_crew]
+  issue_compensation: [cancel_flight]
+  arrange_ground_transport: [cancel_flight]
+  hold_hotel_rooms: [cancel_flight]
+  offer_refund: [cancel_flight]
+  assign_gates: [delay_flight, cancel_flight]
+  move_gate_agents: [delay_flight, cancel_flight]
+
+# What happens if the user says no for good (plain words; {flight}, {n}, {who}, {crew} are filled in). Used only when known.
+consequences:
+  delay_flight: "{flight} keeps its published time; today's process decides what happens to it (it may be held, thinned or cancelled)"
+  cancel_flight: "{flight} is not cancelled by the co-pilot; it will be delayed instead"
+  cancel_flight_no_alternative: "{flight} cannot fly legally; today's process will cancel it"
+  call_in_reserve_crew: "{flight} may be cancelled: its {who} run out of legal duty and today's process picks the crew"
+  swap_crews: "{flight} may be cancelled: its {who} run out of legal duty and today's process picks the crew"
+  deadhead_crew: "{flight} may be cancelled: its {who} run out of legal duty and today's process picks the crew"
+  rebook_passenger: "{n} passengers are not moved to {flight} by the co-pilot; today's rebooking process handles them"
+  issue_compensation: "the co-pilot arranges no room or payment for {n} passengers; the airport desk handles them as today"
+  arrange_ground_transport: "the co-pilot arranges no transport for {n} passengers; the airport desk handles them as today"
+  hold_hotel_rooms: "no hotel rooms are held now; rooms may be gone when passengers need them"
+  offer_refund: "{n} passengers are not offered a refund by the co-pilot"
+  draft_message: "{n} passengers do not get this message; their screens stay as they are until another update"
+  send_status_update: "{n} passengers do not get this message; their screens stay as they are until another update"
+  send_mass_message: "{n} passengers do not get this message; their screens stay as they are until another update"
+  send_crew_message: "the crew is not told by the co-pilot; crew scheduling tells them as today"
+  assign_gates: "{flight} gets no co-pilot gate; today's gate process assigns one"
+  move_gate_agents: "{flight} gets no co-pilot staff plan; today's staffing process handles it"
+  extend_crew_duty: "{flight}'s pilots get no extension; if no legal crew is found, today's process decides (it may cancel {flight})"
+  human_only: "nothing is decided; today's process handles it"
+  default: "the co-pilot does not do this; today's process handles it"
+
+# HUMAN-ONLY decisions (decided_by level human_only, e.g. D02): put to the user as the named person. The rule check still runs;
+# only its "human-only: the co-pilot can only show facts" block is expected (any other block keeps it from the user). The duty
+# manager never answers these and they cannot be handed off. The catalog's joint roles go to the queue role that holds them.
+human_only:
+  roles:
+    captain_and_crew_scheduling: crew_scheduling       # the brief: D02 (extend crew duty) goes to crew scheduling
+    dispatcher_and_captain: network_operations_control # assumption: dispatch sits in network operations control
+    airport_police_and_station_manager: station_manager  # assumption: the station manager is the airline's side of it
+  expected_blocks: [agent_contract]                    # plus action_<action>: the rules saying the co-pilot may not do it itself
+
+destinations:
+  staff_roles:                    # a staff member's roster role -> the destination key shown on a decision's flowchart
+    gate_agent: gate_agents
+    ramp: ramp
+    customer_service: counter
+    wheelchair: wheelchair_agents
+
+# EVENT BUNDLES: every question belongs to the event that caused it (the orchestrator's incident), else "Normal operations".
+bundles:
+  titles:                         # an incident's kind -> its title in the queue (the start time is added: "..., 11:30")
+    weather: "Ground stop at MCI"
+    faa_program: "FAA program at MCI"
+    ground_stop: "Ground stop at MCI"
+    it_outage: "Systems outage"
+    security: "Security event at MCI"
+    airport: "Airport problem at MCI"
+    crew: "Crew problem"
+    other: "Disruption at MCI"
+    unknown: "Disruption at MCI"
+  never_grouped:                  # hard decisions are always decided one by one (assumption: every rebooking counts as hard)
+    [call_in_reserve_crew, swap_crews, deadhead_crew, extend_crew_duty, flag_crew_legality, divert_flight, cancel_flight,
+     delay_flight, rebook_passenger]
+
+# APPROVE WITH A CHANGE: what a person may change before approving, per action. The changed proposal is rule-checked again.
+allowed_changes:
+  assign_gates: [gate]                         # another gate free for the plane's whole stay
+  delay_flight: [delay_min]                    # minutes added to the proposed new departure
+  call_in_reserve_crew: [crew_id]              # another LEGAL reserve or crew the agent found
+  swap_crews: [crew_id]
+  deadhead_crew: [crew_id]
+  send_status_update: [text]                   # message wording; the facts and the message check stay
+  draft_message: [text]
+  send_mass_message: [text]
+  send_staff_briefing: [text]
+  extend_crew_duty: [extension_min]            # how many minutes of extension you approve
+  rebook_passenger: [customer_option]          # one Customer takes another of their rebooking options (customer_id, option_id)
+  delay_min_values: [0, 15, 30, 60]            # assumption: the choices offered (0 = as proposed)
+  extension_min_values: [30, 60, 90, 120]      # assumption: up to the legal maximum (2 h before takeoff, 14 CFR 117.19)
+
+# FRONTLINE VIEWS (flight, Customer, station, clocks, handover)
+views:
+  frontline_roles: [counter_gate_agent]   # frontline staff: flight and Customer views, reports and notes; no approval queue
+  search_min_chars: 2             # assumption: a Customer search needs at least this many characters
+  search_max_results: 20          # assumption
+  rebooking_max_options: 3        # assumption: later flights shown to a Customer
+  crew_clock_within_min: 180      # assumption: the crew clock lists crews legal for less than this
+  rebook_offer_delay_min: 60      # assumption: a counter offers other flights to a Customer whose flight out is this late
+  significant_delay_min: 180      # DOT: a significant delay for a domestic flight is 3 hours or more (a refund is due if declined)
+  refund_due_days: 7              # the DOT prompt-refund timing for card purchases (config/rules law: refund_timing_days)
+  option_labels: ["Best option", "Next best", "Third choice"]   # ranked rebooking options on request (then "Option 4", ...)
+  request_max_options: 6          # assumption: options shown when a Customer asks to change their flight
+  international_regions: ["Mexico / Caribbean"]   # a station region that makes a trip international (config/seed stations)
+  watch_tarmac_min: 120           # assumption: the handover warns about a tarmac wait this long (the limit is 180)
+  report_kinds: [gate_unavailable, jet_bridge_slow, long_queue, special_assistance_waiting, equipment_issue, other]
+  text_max_chars: 500             # assumption: a report or note is short plain text
+
+focus:
+  random_day: most_trip_changes   # a random day follows the tracked passenger with the most trip changes so far (picked once)

@@ -10,6 +10,7 @@ under the shared-state rules (backend/contracts/shared_state.py).
 """
 from copy import deepcopy
 
+from backend.contracts.compact import Pool
 from backend.contracts.context import AgentContext
 from backend.contracts.loader import PII_COLUMNS
 from backend.contracts.shared_state import HEARTBEAT, SHARED, visible
@@ -20,6 +21,7 @@ class SharedStore:
         self.events = []                                       # published source events, each with a run-local id
         self.records = {table: [] for table in SHARED}         # shared, append-only records agents wrote
         self.heartbeats = {}                                   # producer agent -> [times it ran]
+        self.pool = Pool()                                     # the shared versions' repeated entries, kept once
 
 
 class BufferedContext(AgentContext):
@@ -115,13 +117,27 @@ class BufferedContext(AgentContext):
         return super()._check(table, values, mode, row_id, check_owner=False)
 
     def _write_checked(self, table, values, mode, row_id, w):
+        shared = table in self.store.records
+        if shared and mode == "insert":
+            # A shared version (append-only, never changed in place) is copied once: the store, this context's own row and
+            # the audit entry are the same archived copy, which shares entries repeated from the version before
+            # (backend/contracts/compact.py). It used to be copied three times over, a version every few minutes.
+            kept = self.store.pool.copy(values, table)
+            row_id = len(self.saved) + 1
+            self.saved[(table, row_id)] = kept
+            self.audit.append({"at": self.now, "what": f"{self.agent} wrote {table}", "entity_type": table,
+                               "entity_id": str(row_id), "before": None, "after": kept})
+            self.store.records[table].append(kept)                      # visible to readers from its own time on
+            return row_id
         if mode == "insert":
             row_id = len(self.saved) + 1
             self.saved[(table, row_id)] = deepcopy(values)
+        elif shared:                                     # never alter the archived copy the store also holds
+            self.saved[(table, row_id)] = {**deepcopy(self.saved[(table, row_id)]), **deepcopy(values)}
         else:
             self.saved[(table, row_id)].update(deepcopy(values))
         self._audit_row(f"{self.agent} wrote {table}", table, row_id, None, values)
-        if table in self.store.records:
+        if shared:
             self.store.records[table].append(deepcopy(values))           # visible to readers from its own time on
         if table == "events":
             self.outputs.append((values["type"], deepcopy(values.get("payload"))))
