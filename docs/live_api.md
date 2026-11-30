@@ -66,6 +66,11 @@ This call is also the heartbeat.
 ```
 
 - `status`: `running`, `paused`, `finished` or `stopped`.
+  - `finished`: the day ended.
+  - `stopped`: you stopped it, the server restarted, or the simulation itself failed (`error` says why).
+  - Losing the database connection never stops a session. The cloud database closes idle connections, for example while
+    paused. The session checks its connection after `clock.db_ping_after_idle_s` and reconnects, and retries a failed save
+    on a new connection. Anything it still couldn't save goes in the next save.
 - `incidents[].id`: the orchestrator's incident number, as text (for example `"1"`).
 - `truth`:
   - `wrong_now`: passengers with at least one screen that disagrees with the truth now.

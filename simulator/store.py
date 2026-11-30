@@ -23,7 +23,16 @@ class Writer:
 
     # ------------------------------------------------------------ one batch
     def flush(self, world, channels):
+        marks = (world._ev_cursor, world._au_cursor, len(self.incident_event_ids))
         ev, au = world.drain()
+        try:
+            self._flush(ev, au, world, channels)
+        except Exception:
+            world._ev_cursor, world._au_cursor = marks[0], marks[1]     # not saved: these stay queued for the next batch
+            del self.incident_event_ids[marks[2]:]
+            raise
+
+    def _flush(self, ev, au, world, channels):
         with self.conn.cursor() as cur:
             if self.persist_truth:
                 self._new_flights(cur, world)

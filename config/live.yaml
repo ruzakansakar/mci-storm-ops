@@ -11,6 +11,8 @@ clock:
   heartbeat_timeout_s: 20         # assumption: pause on its own if no client asked for the state for this long
   poll_s: 0.25                    # assumption: how often a paused session checks for resume (real seconds)
   write_every_min: 5              # assumption: save the live tables every this many simulated minutes (and on every decision)
+  db_ping_after_idle_s: 60        # assumption: a database connection idle this long (real seconds) is checked before use and
+                                  # replaced if the cloud database closed it (Neon drops idle connections, e.g. while paused)
 
 decisions:
   wait_choices_min: [10, 15]      # the brief: a question can be put off for 10 or 15 minutes

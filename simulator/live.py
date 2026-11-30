@@ -19,6 +19,8 @@ import time
 from datetime import datetime, timezone
 from random import Random
 
+import psycopg
+
 from backend.execution.copilot import serial
 from backend.execution.live_human import OPEN, DecideError, LiveHumans, load_settings
 from backend.execution.live_after import After
@@ -167,13 +169,97 @@ def next_run_id(conn, seed, scenario):
     return f"{scenario}-s{seed}-live-{n}"
 
 
-class LiveWriter:
-    """The run's events and records are saved as every mode saves them; the metrics row says mode 'live'."""
+DB_DOWN = (psycopg.OperationalError, psycopg.InterfaceError)
 
-    def __new__(cls, conn, run_id, seed):
+
+class LiveConnection:
+    """The session's database connection, which outlives the cloud database's idle timeout.
+
+    A live session can sit paused for many minutes; Neon closes a connection left idle, and the next save then fails with
+    "SSL connection has been closed unexpectedly". So a connection idle for longer than clock.db_ping_after_idle_s is checked
+    before use, and replaced if it is closed. try_twice() runs a save and, if the connection was dropped anyway, runs it once
+    more on a new one; it never raises for a lost connection (not even when reconnecting fails), so a save never ends a run."""
+
+    def __init__(self, connect, ping_after_s, clock=time.monotonic):
+        self._connect, self.ping_after_s, self._clock = connect, ping_after_s, clock
+        self._c, self.last_used, self.reconnects, self._opened = None, None, 0, False
+
+    def _open(self):
+        self.close()
+        self._c = None
+        if self._opened:
+            self.reconnects += 1
+        self._c = self._connect()
+        self._opened = True
+        self.last_used = self._clock()
+
+    def ensure(self):
+        if self._c is None or self._c.closed:
+            self._open()
+        elif self._clock() - self.last_used > self.ping_after_s:
+            try:
+                with self._c.cursor() as cur:
+                    cur.execute("SELECT 1")
+                self._c.commit()
+            except DB_DOWN:
+                self._open()
+        self.last_used = self._clock()
+        return self._c
+
+    def try_twice(self, save):
+        """save(); if the database dropped the connection, again on a new connection. Returns the error if both failed."""
+        err = None
+        for _ in (1, 2):
+            try:
+                save()
+                return None
+            except DB_DOWN as e:
+                err = e
+                self.rollback()
+                self.close()
+                self._c = None                                   # the next use opens a new connection
+        return err
+
+    def cursor(self, *a, **kw):
+        return self.ensure().cursor(*a, **kw)
+
+    def commit(self):
+        self.last_used = self._clock()
+        self._c.commit()
+
+    def rollback(self):
+        try:
+            if self._c is not None and not self._c.closed:
+                self._c.rollback()
+        except DB_DOWN:
+            pass
+
+    def close(self):
+        try:
+            if self._c is not None and not self._c.closed:
+                self._c.close()
+        except DB_DOWN:
+            pass
+
+    @property
+    def raw(self):
+        return self._c
+
+
+class LiveWriter:
+    """The run's events and records are saved as every mode saves them; the metrics row says mode 'live'. A batch of events
+    that cannot be saved (the database dropped the connection) is tried again on a new connection, and if that fails too it
+    stays queued for the next batch: saving never ends the session."""
+
+    def __new__(cls, conn, run_id, seed, on_problem=None):
         from simulator.store import Writer
 
         class _W(Writer):
+            def flush(self, world, channels):
+                err = self.conn.try_twice(lambda: Writer.flush(self, world, channels))
+                if err is not None and on_problem:
+                    on_problem(err)
+
             def finish(self, scenario, metrics, mode, until):
                 return super().finish(scenario, {**metrics, "mode": "live"}, "live", until)
         return _W(conn, run_id, seed, persist_truth=False)
@@ -214,6 +300,7 @@ class LiveSession:
         self.views = None
         self.thread = None
         self.conn = None
+        self.save_problem = None         # the last save that failed twice (kept for the next save; never ends the session)
 
     # ------------------------------------------------------------ start / run
     def start(self, background=True):
@@ -229,14 +316,15 @@ class LiveSession:
         self.lock.acquire()
         try:
             if self.connect is not None:
-                self.conn = self.connect()
+                self.conn = LiveConnection(self.connect, float(self.s["clock"]["db_ping_after_idle_s"]), self.clock)
                 ensure_tables(self.conn)
                 if self.baseline is None:
                     self.baseline = ensure_today(self.conn, self.seed, self.scenario, self.data)
                 self.orchestrated = load_run_metrics(self.conn, run_id_for(self.seed, self.scenario, "orchestrated"))
                 self._save_session()
             self.baseline = self.baseline or Baseline({})
-            self.writer = LiveWriter(self.conn, self.run_id, self.seed) if self.conn is not None else None
+            self.writer = (LiveWriter(self.conn, self.run_id, self.seed, on_problem=self._save_problem)
+                           if self.conn is not None else None)
             kw = {"writer": self.writer} if self.writer is not None else {}
             until = self.until
             self.result = simulate(self.seed, self.scenario, mode="orchestrated", data=self.data, run_id=self.run_id,
@@ -720,16 +808,30 @@ class LiveSession:
                  self.error, self.started_at, self.ended_at))
         self.conn.commit()
 
+    def _save_problem(self, err):
+        self.save_problem = {"minute": self.minute, "error": f"{type(err).__name__}: {err}"}
+        self.save_now = True                                    # try again at the next chance
+
     def _save(self, final=False):
-        from psycopg.types.json import Jsonb
-        self.save_now = False
+        """Save what changed. A save that fails because the database dropped the connection is tried once more on a new
+        connection; if that fails too, nothing is marked saved (it all goes in the next save) and the session carries on."""
+        self.save_now, self.save_problem = False, None
         if getattr(self, "writer", None) is not None and self.world is not None and not final:
             self.writer.flush(self.world, self.channels)       # the run's events so far (the day page reads them while it runs)
+        err = self.conn.try_twice(self._save_once)
+        if err is not None:
+            self._save_problem(err)
+
+    def _save_once(self):
+        from psycopg.types.json import Jsonb
         h = self.humans
+        dirty = set(h.dirty) if h is not None else set()
+        traces_to = len(h.traces) if h is not None else 0
+        minutes_to = len(self.minutes)
         with self.conn.cursor() as cur:
             if h is not None:
                 rows = []
-                for qid in sorted(h.dirty):
+                for qid in sorted(dirty):
                     q = h.by_id[qid]
                     rows.append((self.run_id, q.id, q.agent, q.action, q.role, Jsonb(serial(q.target)), _m(q.asked_at),
                                  _m(q.deadline_at), bool(q.urgent), q.status, q.group_key, list(q.depends_on), q.priority_score,
@@ -745,22 +847,23 @@ class LiveSession:
                         "group_key=EXCLUDED.group_key, depends_on=EXCLUDED.depends_on, priority_score=EXCLUDED.priority_score, "
                         "answer=EXCLUDED.answer, snoozed_until=EXCLUDED.snoozed_until, escalated=EXCLUDED.escalated, "
                         "answered_minute=EXCLUDED.answered_minute", rows)
-                h.dirty = set()
-                new = h.traces[self.saved_traces:]
+                new = h.traces[self.saved_traces:traces_to]
                 if new:
                     cur.executemany("INSERT INTO live_decision_traces (run_id, question_id, snapshot, at_minute, trace) "
                                     "VALUES (%s,%s,%s,%s,%s)",
                                     [(self.run_id, qid, snap, self.minute, Jsonb(serial(tr))) for qid, snap, tr in new])
-                    self.saved_traces = len(h.traces)
-            new = self.minutes[self.saved_minutes:]
+            new = self.minutes[self.saved_minutes:minutes_to]
             if new:
                 cur.executemany("INSERT INTO live_minutes (run_id, minute, wrong_now, wrong_minutes_total, today_wrong_now, "
                                 "today_wrong_minutes_total, pending, focus) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
                                 "ON CONFLICT (run_id, minute) DO NOTHING",
                                 [(self.run_id, r["minute"], r["wrong_now"], r["wrong_minutes_total"], r["today_wrong_now"],
                                   r["today_wrong_minutes_total"], r["pending"], Jsonb(serial(r["focus"]))) for r in new])
-                self.saved_minutes = len(self.minutes)
         self.conn.commit()
+        if h is not None:                                       # only now is it saved
+            h.dirty -= dirty
+            self.saved_traces = traces_to
+        self.saved_minutes = minutes_to
         self._save_session()
 
 

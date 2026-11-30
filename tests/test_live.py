@@ -329,6 +329,97 @@ def test_a_session_is_saved_and_read_back_after_it_ends(db, data):
     assert any(r["run_id"] == rid for r in client.get("/api/live/sessions").json())
 
 
+def test_pause_approve_resume_survives_the_database_dropping_the_connection(db, data):
+    """The bug: paused at 11:35, the user approved a question; Neon had closed the idle connection, the save failed with
+    "SSL connection has been closed unexpectedly" and the session went to "stopped". Pause, approve while paused, resume:
+    the run carries on, and the decision is saved, even when the database drops the connection twice."""
+    from backend.database import connect
+    clock = {"now": 0.0}
+    seen = {}
+
+    def kill():                                           # what Neon does to an idle connection: the network link is cut
+        import socket
+        sock = socket.socket(fileno=socket.dup(s.conn.raw.pgconn.socket))
+        sock.shutdown(socket.SHUT_RDWR)
+        sock.close()
+
+    def user(s, t):
+        if "paused_at" not in seen:
+            q = next((q for q in s.queue_items() if s.question(q["id"]).status == "waiting"), None)
+            if q is not None:
+                seen.update(paused_at=t, qid=q["id"])
+                s.control("pause")
+        elif "resumed" in seen and t == seen["paused_at"] + 7 and "second_kill" not in seen:
+            seen["second_kill"] = s.conn.reconnects
+            kill()                                         # dropped again mid-run, without an idle gap: the save retries
+
+    def sleep(sec):
+        clock["now"] += sec
+        if s.status == "running":
+            s.heartbeat = clock["now"]                     # a client is watching
+        elif s.status == "paused" and "resumed" not in seen:
+            step = seen.setdefault("step", 0)
+            if step == 0:
+                kill()
+                clock["now"] += 2 * s.s["clock"]["db_ping_after_idle_s"]     # paused for a while
+            elif step == 1:
+                seen["decided"] = s.decide([seen["qid"]], "approve")
+            elif step == 2:
+                seen["resumed"] = s.control("resume")
+            seen["step"] = step + 1
+
+    conn = connect()
+    L.ensure_tables(conn)
+    rid = L.next_run_id(conn, 7, "a31_storm")
+    conn.close()
+    s = L.LiveSession(rid, connect=connect, data=data, sleep=sleep, clock=lambda: clock["now"], driver=user,
+                      live_from="11:00", until=12 * 60)
+    s.run()
+    assert s.error is None, getattr(s, "trace_text", s.error)
+    assert s.minute > seen["paused_at"] + 10 and s.save_problem is None              # it ran on after the resume
+    assert seen["decided"][0]["error"] is None and seen["resumed"]["status"] == "running"
+    assert s.conn.reconnects >= seen["second_kill"] + 1 >= 2                         # both dropped connections were replaced
+    db.execute("SELECT answer->>'decision', answered_minute FROM live_questions WHERE run_id=%s AND id=%s", (rid, seen["qid"]))
+    answer, minute = db.fetchone()
+    assert answer == "approved" and minute == seen["paused_at"]                      # the decision made while paused is saved
+    db.execute("SELECT max(minute) FROM live_minutes WHERE run_id=%s", (rid,))
+    assert db.fetchone()[0] >= seen["paused_at"] + 10                                # and the minutes after both drops
+
+
+def test_a_save_survives_the_database_refusing_to_reconnect():
+    """While the cloud database wakes up a new connection can fail too: that is a failed save (tried again later), not an
+    error that ends the session."""
+    import psycopg
+    calls = []
+
+    class Conn:
+        closed = False
+
+        def cursor(self):
+            raise psycopg.OperationalError("SSL connection has been closed unexpectedly")
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    def connect():
+        calls.append(1)
+        if len(calls) == 2:
+            raise psycopg.OperationalError("connection refused")      # the reconnect fails as well
+        return Conn()
+
+    c = L.LiveConnection(connect, 60, clock=lambda: 0.0)
+
+    def save():
+        with c.cursor() as cur:
+            cur.execute("SELECT 1")
+    err = c.try_twice(save)
+    assert isinstance(err, psycopg.OperationalError)                 # reported, not raised
+    assert c.try_twice(lambda: c.ensure()) is None and len(calls) == 3   # the next save gets a new connection
+
+
 def test_the_api_writes_only_through_start_control_and_decide(monkeypatch, db):
     paths = app.openapi()["paths"]
     writes = sorted(p for p, ops in paths.items() for m in ops if m not in ("get", "head"))
