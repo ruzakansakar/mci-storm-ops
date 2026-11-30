@@ -75,6 +75,8 @@ def simulate(seed: int, scenario: str = DEFAULT_SCENARIO, mode: str = "today", u
     comparison = ComparisonRecorder(load_settings(), focus_passenger(data))
     copilot = None
     event_cursor = 0
+    from backend.contracts.compact import Pool
+    audit_pool = Pool()
     if mode in ("copilot", "orchestrated"):
         from backend.orchestrator.loop import Orchestrator as Copilot     # Phase 5a: the orchestrator owns the minute loop
         schedule = [{k: f[k] for k in ("id", "direction", "origin", "destination", "sched_dep", "sched_arr")}
@@ -178,10 +180,11 @@ def simulate(seed: int, scenario: str = DEFAULT_SCENARIO, mode: str = "today", u
                                      agent if agent.startswith("human:") else      # live mode: the person in the loop
                                      "system" if agent.startswith("system:") else "agent", "actor_name": agent,
                                      "station": None, "payload": serial(payload), "incident": False})
-            for a in audits:
+            for a in audits:      # serial(), with entries repeated from the version before kept once (compact.py)
                 world.audit_rows.append({"t": t, "actor": "agent", "actor_name": a["agent"], "what": a["what"],
                                          "entity_type": a["entity_type"], "entity_id": a["entity_id"],
-                                         "before": serial(a["before"]), "after": serial(a["after"])})
+                                         "before": audit_pool.serial(a["before"], (a["what"], "before")),
+                                         "after": audit_pool.serial(a["after"], (a["what"], "after"))})
         recorder.tick(t, world, channels)
         comparison.tick(t, world, channels)
         if on_tick:

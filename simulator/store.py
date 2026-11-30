@@ -11,6 +11,9 @@ from psycopg.types.json import Jsonb
 from simulator.clock import at
 
 
+SHARED_BATCH = 25          # rows per insert when saving the shared versions and the plans in the metrics (memory, not speed)
+
+
 def _t(v):
     return at(v) if isinstance(v, int) else v
 
@@ -128,11 +131,13 @@ class Writer:
                 continue
             cols = [c for c in rows[0] if c not in ("agent_run_id", "run_id")]
             with self.conn.cursor() as cur:
-                cur.executemany(
-                    f"INSERT INTO {table} (agent_run_id, run_id, {', '.join(cols)}) "
-                    f"VALUES (%s, %s, {', '.join(['%s'] * len(cols))})",
-                    [[f"{self.run_id}:{meta['producer']}", self.run_id] + [Jsonb(r[c]) if c in jsonish else r[c] for c in cols]
-                     for r in rows])
+                # in batches, in order: a day's recovery plans are ~100 MB of JSON, too much to hold as text all at once
+                for i in range(0, len(rows), SHARED_BATCH):
+                    cur.executemany(
+                        f"INSERT INTO {table} (agent_run_id, run_id, {', '.join(cols)}) "
+                        f"VALUES (%s, %s, {', '.join(['%s'] * len(cols))})",
+                        [[f"{self.run_id}:{meta['producer']}", self.run_id] + [Jsonb(r[c]) if c in jsonish else r[c] for c in cols]
+                         for r in rows[i:i + SHARED_BATCH]])
 
     def save_hotel_ledger(self, ledger):
         """The rooms the co-pilot actually held, assigned and released (its own table; never a truth table)."""
@@ -256,7 +261,25 @@ class Writer:
             if self.incident_event_ids:
                 cur.executemany("INSERT INTO incident_events (incident_id, event_id) VALUES (%s,%s)",
                                 [(incident_id, e) for e in self.incident_event_ids])
-            cur.execute("INSERT INTO metric_runs (run_id, seed, mode, scenario, metrics) VALUES (%s,%s,%s,%s,%s)",
-                        (self.run_id, self.seed, mode, scenario.name, Jsonb(metrics)))
+            self._save_metrics(cur, mode, scenario.name, metrics)
         self.conn.commit()
         return incident_id
+
+    def _save_metrics(self, cur, mode, scenario_name, metrics):
+        """The metrics row. A co-pilot day's network.plans (every plan version) is ~100 MB of JSON: sent as one value it needed
+        two or three times that in memory at the end of a live session. So the plans go first, a few at a time, into a temporary
+        table, and the server puts them in the row in their order: the stored row is the same JSON value."""
+        plans = (metrics.get("network") or {}).get("plans") if isinstance(metrics.get("network"), dict) else None
+        if not isinstance(plans, list) or len(plans) <= SHARED_BATCH:
+            cur.execute("INSERT INTO metric_runs (run_id, seed, mode, scenario, metrics) VALUES (%s,%s,%s,%s,%s)",
+                        (self.run_id, self.seed, mode, scenario_name, Jsonb(metrics)))
+            return
+        cur.execute("CREATE TEMP TABLE IF NOT EXISTS metric_parts (i int PRIMARY KEY, v jsonb NOT NULL) ON COMMIT DROP")
+        for i in range(0, len(plans), SHARED_BATCH):
+            cur.executemany("INSERT INTO metric_parts (i, v) VALUES (%s, %s)",
+                            [(i + j, Jsonb(p)) for j, p in enumerate(plans[i:i + SHARED_BATCH])])
+        rest = {**metrics, "network": {**metrics["network"], "plans": []}}
+        cur.execute("INSERT INTO metric_runs (run_id, seed, mode, scenario, metrics) VALUES (%s,%s,%s,%s, "
+                    "jsonb_set(%s::jsonb, '{network,plans}', (SELECT jsonb_agg(v ORDER BY i) FROM metric_parts)))",
+                    (self.run_id, self.seed, mode, scenario_name, Jsonb(rest)))
+        cur.execute("DROP TABLE metric_parts")

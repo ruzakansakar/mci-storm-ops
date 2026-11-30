@@ -147,6 +147,23 @@ def load_run_metrics(conn, run_id):
     return row[0] if row else None
 
 
+RESULT_KEYS = ("passenger_minutes_of_disagreement", "critical_passenger_minutes_wrong", "lost_updates_wrong_end",
+               "flights_cancelled", "passengers_stranded_overnight")      # what results() shows of another run
+
+
+def load_run_summary(conn, run_id):
+    """Only what results() reads of another run's metrics (the keys above and the focus passenger's last minute). The whole
+    row of an orchestrated day holds every plan version (about 100 MB of JSON): loading it took a session to ~570 MB."""
+    keys = ", ".join(f"'{k}', metrics->'{k}'" for k in RESULT_KEYS)
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT CASE WHEN metrics = '{{}}'::jsonb THEN metrics ELSE jsonb_build_object({keys}, 'maya_minutes', "
+                    "CASE WHEN jsonb_typeof(metrics->'maya_minutes') = 'array' AND jsonb_array_length(metrics->'maya_minutes') > 0 "
+                    "THEN jsonb_build_array(metrics->'maya_minutes'->-1) END) END "
+                    "FROM metric_runs WHERE run_id=%s ORDER BY id DESC LIMIT 1", (run_id,))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
 def ensure_today(conn, seed, scenario, data=None):
     """The matching today run (made first, without wiping anything, if it is missing)."""
     rid = run_id_for(seed, scenario, "today")
@@ -320,7 +337,7 @@ class LiveSession:
                 ensure_tables(self.conn)
                 if self.baseline is None:
                     self.baseline = ensure_today(self.conn, self.seed, self.scenario, self.data)
-                self.orchestrated = load_run_metrics(self.conn, run_id_for(self.seed, self.scenario, "orchestrated"))
+                self.orchestrated = load_run_summary(self.conn, run_id_for(self.seed, self.scenario, "orchestrated"))
                 self._save_session()
             self.baseline = self.baseline or Baseline({})
             self.writer = (LiveWriter(self.conn, self.run_id, self.seed, on_problem=self._save_problem)
