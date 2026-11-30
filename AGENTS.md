@@ -3,6 +3,8 @@ A one-person class project: a "Ground-Stop Co-Pilot" for Southwest Airlines at K
 
 ENVIRONMENT
 Windows, PowerShell, VS Code, Python venv (.venv), PostgreSQL on Neon (cloud, about 50–100 ms per round trip, so batch writes). No Docker. psycopg v3, pytest. Repo: github.com/ruzakansakar/mci-storm-ops.
+pytest wipes its database, so it runs only on TEST_DATABASE_URL from .env (tests/conftest.py). It refuses to start if that is missing
+or names the same database as DATABASE_URL, so the demo database is never wiped by tests.
 
 AGREED ARCHITECTURE (decided by the project owner; do not change)
 - Orchestrator: plain code, no AI. Routes work, runs the rule check on every proposal, catches conflicts between agents, escalates to humans. Part 1 (5a: coordination, no world changes) BUILT in backend/orchestrator/.

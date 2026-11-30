@@ -46,6 +46,12 @@ cp .env.example .env          # Windows PowerShell: copy .env.example .env
 ```
 
 3. Open `.env` and paste your Neon string after `DATABASE_URL=`. Never commit `.env` (it's already in `.gitignore`).
+   - The tests need a **second, separate database** (in Neon: a second database, or a branch of the project). Paste its
+     string after `TEST_DATABASE_URL=`.
+   - pytest wipes and rebuilds whichever database it uses, so it only ever uses `TEST_DATABASE_URL`.
+   - pytest refuses to start if `TEST_DATABASE_URL` is missing, or names the same database as `DATABASE_URL` (the same host
+     and database name, even through Neon's pooled host).
+   - The demo database (`DATABASE_URL`) is never touched by tests, so a live session or replay can keep running while they do.
 4. Install and load:
 
 ```bash
@@ -55,7 +61,7 @@ pip install -r requirements.txt
 python -m scripts.reset_db    # builds every table and loads the data (numbers come from config/seed.yaml)
 python -m scripts.summary     # plain-English check
 python -m scripts.rules_demo  # the rules in plain English + the A31 example
-pytest                        # automated checks (the simulator ones take ~40 s)
+pytest                        # automated checks on the TEST database (the simulator ones take ~40 s)
 ```
 
 ## What Phase 1 gives you
@@ -412,7 +418,7 @@ The shared cause vocabulary is in `config/channel_causes.yaml`. Raw simulator ev
 story; reported causes use the common names. An itinerary change is no longer mistaken for a seat-only hold. On seed 7 the
 cause-label score changed from 95.7% to 89.7%; normal-wait versus stuck remains an inference, and the judge was not relaxed.
 
-Run these commands in order. Never run tests while a simulation or replay is writing to the database:
+Run these commands in order. pytest uses its own database (`TEST_DATABASE_URL`); the commands after it use the demo database:
 
 ```powershell
 python -m pytest -q
@@ -586,7 +592,7 @@ python -m simulator.run --seed 7 --scenario a31_storm --mode copilot
 python -m simulator.report --run-id a31_storm-s7-today
 ```
 
-Run these after pytest has finished: pytest rebuilds the database. Seed 7's C35 swap produces held drafts for Maya and
+Run these on the demo database (pytest only rebuilds the test database). Seed 7's C35 swap produces held drafts for Maya and
 C35 plus an internal staff note. Approval does not apply that swap, so the passenger and crew drafts are never sent.
 The draft omits a report-by time because the proposal does not supply one.
 
